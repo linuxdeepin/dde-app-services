@@ -1,3 +1,11 @@
+dde-app-services (1.0.49) unstable; urgency=medium
+
+  * fix: correct DConfig catalog entries and editor user switching
+  * feat: add recursive subpaths support for DConfig
+  * perf(dconfig): defer initial subpaths notification
+
+ -- Fangxun Zhao <zhaofangxun@uniontech.com>  Tue, 08 Dec 2026 20:13:27 +0800
+
 dde-app-services (1.0.48) unstable; urgency=medium
 
   * fix(dconfig-daemon): let root read and write the configure items of any
