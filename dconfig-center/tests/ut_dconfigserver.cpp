@@ -4,6 +4,7 @@
 
 #include <QBuffer>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QSignalSpy>
 #include <QThread>
@@ -135,8 +136,29 @@ TEST_F(ut_DConfigServer, subpathsFromRootSingleAndNestedConnections) {
         ASSERT_TRUE(resource);
         auto conn = resource->getConn(APP_ID, TestUid);
         ASSERT_TRUE(conn);
-        EXPECT_EQ(conn->property("subpaths").toStringList(), byConnection.value(subpath));
+        QSignalSpy changed(conn, &DSGConfigConn::subpathsChanged);
+        const auto expectedPaths = byConnection.value(subpath);
+        EXPECT_EQ(conn->property("subpaths").toStringList(), expectedPaths);
+        EXPECT_EQ(changed.count(), 0);
+        QCoreApplication::sendPostedEvents(conn, QEvent::MetaCall);
+        EXPECT_EQ(changed.count(), expectedPaths.isEmpty() ? 0 : 1);
+        resource->notifySubpathChanged();
+        EXPECT_EQ(changed.count(), expectedPaths.isEmpty() ? 0 : 1);
     }
+}
+
+TEST_F(ut_DConfigServer, releasesConnectionBeforeInitialSubpathsNotification) {
+    server->acquireManager(APP_ID, FILE_NAME, {});
+    auto resource = server->resourceObject(getGenericResourceKey(FILE_NAME, {}));
+    ASSERT_TRUE(resource);
+    auto conn = resource->getConn(APP_ID, TestUid);
+    ASSERT_TRUE(conn);
+    QSignalSpy changed(conn, &DSGConfigConn::subpathsChanged);
+
+    conn->release();
+    ASSERT_EQ(resource->getConn(APP_ID, TestUid), nullptr);
+    QCoreApplication::sendPostedEvents(conn, QEvent::MetaCall);
+    EXPECT_EQ(changed.count(), 0);
 }
 
 TEST_F(ut_DConfigServer, subpathsChangedWhenOverridesAddedAndRemoved) {
@@ -163,6 +185,8 @@ TEST_F(ut_DConfigServer, subpathsChangedWhenOverridesAddedAndRemoved) {
     EXPECT_EQ(changed.count(), 0);
     server->reload();
     ASSERT_EQ(changed.count(), 1);
+    QCoreApplication::sendPostedEvents(conn, QEvent::MetaCall);
+    EXPECT_EQ(changed.count(), 1);
     EXPECT_EQ(conn->subpaths(), QStringList{"/a/b"});
 
     // One remaining override keeps the path visible without another notification.
@@ -192,6 +216,7 @@ TEST_F(ut_DConfigServer, userCacheWriteNotifiesAncestorOnReload) {
     ASSERT_TRUE(leaf);
     ASSERT_TRUE(root->subpaths().isEmpty());
     QSignalSpy changed(root, &DSGConfigConn::subpathsChanged);
+    QCoreApplication::sendPostedEvents(root, QEvent::MetaCall);
 
     server->m_syncRequestCache->setDelaySyncTime(1);
     leaf->setValue("key2", QDBusVariant(QString("updated")));
@@ -218,6 +243,8 @@ TEST_F(ut_DConfigServer, globalCacheBatchRefreshesAllConnections) {
     ASSERT_TRUE(second);
     QSignalSpy firstChanged(first, &DSGConfigConn::subpathsChanged);
     QSignalSpy secondChanged(second, &DSGConfigConn::subpathsChanged);
+    QCoreApplication::sendPostedEvents(first, QEvent::MetaCall);
+    QCoreApplication::sendPostedEvents(second, QEvent::MetaCall);
 
     server->acquireManager(APP_ID, name, "/a/user");
     auto userResource = server->resourceObject(getGenericResourceKey(name, "/a/user"));

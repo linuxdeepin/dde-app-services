@@ -101,7 +101,11 @@ DSGConfigConn *DSGConfigResource::createConn(const QString &appid, const uint ui
     QObject::connect(conn, &DSGConfigConn::releaseChanged, this, &DSGConfigResource::onReleaseChanged);
     QObject::connect(conn, &DSGConfigConn::globalValueChanged, this, &DSGConfigResource::onGlobalValueChanged);
     QObject::connect(conn, &DSGConfigConn::valueChanged, this, &DSGConfigResource::onValueChanged);
-    conn->notifySubpathsChanged();
+    // Directory discovery can wait until the acquireManager reply has been sent.
+    QMetaObject::invokeMethod(conn, [this, conn] {
+        if (getConn(conn->key()) == conn)
+            conn->notifySubpathsChanged();
+    }, Qt::QueuedConnection);
     return conn;
 }
 
