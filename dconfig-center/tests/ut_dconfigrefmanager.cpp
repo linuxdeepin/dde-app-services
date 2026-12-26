@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QSignalSpy>
@@ -183,7 +184,7 @@ TEST_F(ut_DConfigRefServer, setDelayReleaseTime) {
 
     ASSERT_EQ(spy.count(), 0);
 
-    spy.wait(server->delayReleaseTime());
+    ASSERT_TRUE(spy.wait(1000));
 
     ASSERT_EQ(spy.count(), 1);
 
@@ -248,13 +249,65 @@ TEST_F(ut_ConfigSyncRequestCache, base) {
 
     ASSERT_EQ(cache->requestsCount(), 2);
 
-    spy.wait(cache->delaySyncTime());
+    ASSERT_TRUE(spy.wait(1000));
     ASSERT_EQ(spy.count(), 1);
 
     ASSERT_EQ(cache->requestsCount(), 1);
 
-    spy.wait(cache->delaySyncTime());
+    ASSERT_TRUE(spy.wait(1000));
     ASSERT_EQ(spy.count(), 2);
 
     ASSERT_EQ(cache->requestsCount(), 0);
+}
+
+TEST_F(ut_DConfigRefServer, rescheduleAndCancelIdleRelease)
+{
+    const QString key = "/app/name/17";
+    QSignalSpy spy(server.data(), &RefManager::releaseResource);
+    server->setDelayReleaseTime(60000);
+    server->refResource(Service1, key);
+    server->derefResource(Service1, key);
+    server->setDelayReleaseTime(0);
+    server->refResource(Service1, key);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(spy.isEmpty());
+    EXPECT_EQ(server->getRefResourceCountOnAllService(key), 1);
+
+    server->setDelayReleaseTime(60000);
+    server->releaseService(Service1);
+    server->setDelayReleaseTime(0);
+    ASSERT_TRUE(spy.wait(1000));
+    EXPECT_EQ(server->getResourceCount(), 0);
+}
+
+TEST_F(ut_DConfigRefServer, discardUserCancelsTimersAndReverseReferences)
+{
+    server->setDelayReleaseTime(60000);
+    server->refResource(Service1, "/a/name/17");
+    server->refResource(Service2, "/a/name/17");
+    server->refResource(Service1, "/a/name/18");
+    server->refResource(Service1, "/b/name/17");
+    server->derefResource(Service1, "/b/name/17");
+    server->discardUser(17);
+    EXPECT_TRUE(server->m_delayReleaseingConns.isEmpty());
+    EXPECT_EQ(server->getResourceCountOnTheService(Service1), 1);
+    EXPECT_EQ(server->getResourceCountOnTheService(Service2), 0);
+    EXPECT_EQ(server->getRefResourceCountOnAllService("/a/name/18"), 1);
+}
+
+TEST_F(ut_ConfigSyncRequestCache, discardUserKeepsOtherUsersAndGlobalRetries)
+{
+    const auto user = ConfigSyncRequestCache::userKey("/a/prefs/17");
+    const auto other = ConfigSyncRequestCache::userKey("/a/prefs/18");
+    const auto global = ConfigSyncRequestCache::globalKey("/a/prefs/17");
+    cache->retry(user);
+    cache->pushRequest(user);
+    cache->pushRequest(other);
+    cache->retry(global);
+    ASSERT_EQ(cache->requestsCount(), 3);
+    cache->discardUser(17);
+    EXPECT_EQ(cache->requestsCount(), 2);
+    EXPECT_TRUE(cache->m_configCacheKeys.contains(other));
+    EXPECT_TRUE(cache->m_configCacheKeys.contains(global));
+    EXPECT_FALSE(cache->m_failures.contains(user));
 }
