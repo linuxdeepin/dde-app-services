@@ -67,6 +67,7 @@ TEST(ut_dconfig_global, isGenericResourceConnTrue) {
 
 TEST(ut_dconfig_global, isGenericResourceConnFalse) {
     ASSERT_FALSE(isGenericResourceConn("/org.foo.app/example/0"));
+    EXPECT_FALSE(isGenericResourceConn("/_app/example/0"));
 }
 
 // ---------------------------------------------------------------------------
@@ -212,11 +213,8 @@ TEST(ut_dconfig_global, getUserNameByUidRoot) {
 }
 
 TEST(ut_dconfig_global, getUserNameByUidInvalid) {
-    // Source bug: getUserNameByUid() calls getpwuid() without null check.
-    // For a non-existent uid, getpwuid() returns nullptr, causing segfault
-    // at `passwd->pw_name` dereference (dconfig_global.h).
-    // Defect report filed; do not modify source. Skipping this test case.
-    GTEST_SKIP() << "Source bug: getpwuid() nullptr dereference for invalid uid (dconfig_global.h)";
+    const uint invalid = uint(-1);
+    EXPECT_EQ(getUserNameByUid(invalid), QString::number(invalid));
 }
 
 // ---------------------------------------------------------------------------

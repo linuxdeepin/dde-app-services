@@ -32,7 +32,9 @@ DSGConfigResource::~DSGConfigResource()
     qDeleteAll(m_conns);
     m_conns.clear();
 
-    save();
+    m_syncRequestCache = nullptr;
+    if (!save())
+        qCWarning(cfLog) << "Failed to save resource on shutdown" << m_key;
 
     qDeleteAll(m_files);
     m_files.clear();
@@ -83,7 +85,6 @@ DSGConfigConn *DSGConfigResource::createConn(const QString &appid, const uint ui
         (void) new DSGConfigManagerAdaptor(connPointer.get());
         QDBusConnection bus = QDBusConnection::systemBus();
         const auto path = connPointer->path();
-        bus.unregisterObject(path);
         if (!bus.registerObject(path, connPointer.get())) {
             qWarning() << QString("Can't register the object %1.").arg(path);
             return nullptr;
@@ -100,7 +101,7 @@ DSGConfigConn *DSGConfigResource::createConn(const QString &appid, const uint ui
 
     QObject::connect(conn, &DSGConfigConn::releaseChanged, this, &DSGConfigResource::onReleaseChanged);
     QObject::connect(conn, &DSGConfigConn::globalValueChanged, this, &DSGConfigResource::onGlobalValueChanged);
-    QObject::connect(conn, &DSGConfigConn::valueChanged, this, &DSGConfigResource::onValueChanged);
+    QObject::connect(conn, &DSGConfigConn::userValueChanged, this, &DSGConfigResource::onUserValueChanged);
     // Directory discovery can wait until the acquireManager reply has been sent.
     QMetaObject::invokeMethod(conn, [this, conn] {
         if (getConn(conn->key()) == conn)
@@ -123,70 +124,69 @@ int DSGConfigResource::connSize() const
  \brief 重新解析文件
  \return 返回重新解析状态
  */
+bool DSGConfigResource::reparseAll()
+{
+    bool ok = true;
+    for (const auto &key : m_files.keys()) {
+        if (!reparse(key.section('/', 1, 1)))
+            ok = false;
+    }
+    return ok;
+}
+
 bool DSGConfigResource::reparse(const QString &appid)
 {
-    const auto &resouceKey = getResourceKey(appid, m_key);
-    auto file = getFile(resouceKey);
+    const auto resourceKey = getResourceKey(appid, m_key);
+    auto file = getFile(resourceKey);
     if (!file)
         return true;
 
-    std::unique_ptr<DConfigFile> config(new DConfigFile(*file));
-    config->globalCache()->setCachePathPrefix(configPrefixPath() + "/global");
-    auto newMeta = config->meta();
-    if (!newMeta->load()) {
-        qWarning() << QString("Reparse resource error for [%1].").arg(m_key);
+    auto candidate = std::make_unique<DConfigFile>(*file);
+    auto newMeta = candidate->meta();
+    if (!newMeta->load(m_localPrefix)) {
+        qCWarning(cfLog) << "Failed to reload" << resourceKey;
         return false;
     }
 
-    QMap<DConfigCache*, QList<QString>> cacheChangedValues;
-    DConfigMeta *oldMeta = file->meta();
-    QList<DConfigCache*> caches;
+    const auto oldMeta = file->meta();
+    const auto oldKeys = oldMeta->keyList();
+    const auto newKeys = newMeta->keyList();
+    QSet<QString> keys(oldKeys.begin(), oldKeys.end());
+    keys.unite(QSet<QString>(newKeys.begin(), newKeys.end()));
 
-    for (auto  item : cachesOfTheResource(resouceKey))
-        caches.push_back(item);
-
-    caches.push_back(file->globalCache());
-
-    // cache and valuechanged.
-    for (auto cache : caches) {
-        QList<QString> changedValues;
-        for (auto key : oldMeta->keyList()) {
-            if (oldMeta->flags(key).testFlag(DConfigFile::Global) ^ cache->isGlobal())
-                continue;
-
-            if (file->value(key, cache) == config->value(key, cache))
-                continue;
-
-            changedValues.push_back(key);
+    const auto users = cachesOfTheResource(resourceKey);
+    QMap<ConnKey, QStringList> userChanges;
+    QStringList globalChanges;
+    for (const auto &key : std::as_const(keys)) {
+        const bool wasGlobal = oldMeta->flags(key).testFlag(DConfigFile::Global);
+        const bool isGlobal = newMeta->flags(key).testFlag(DConfigFile::Global);
+        if (wasGlobal || isGlobal) {
+            if (wasGlobal != isGlobal || file->value(key) != candidate->value(key))
+                globalChanges.append(key);
+            continue;
         }
-        if (!changedValues.isEmpty()) {
-            cacheChangedValues[cache] = changedValues;
-        }
-        repareCache(cache, oldMeta, newMeta);
-    }
-
-    // config refresh.
-    std::unique_ptr<DConfigFile> oldConfig(file);
-    m_files[resouceKey] = config.release();
-
-    // emit valuechanged.
-    for (auto iter = cacheChangedValues.begin(); iter != cacheChangedValues.end(); ++iter) {
-        if (iter.key()->isGlobal()) {
-            for (const QString &key : iter.value()) {
-                doGlobalValueChanged(key, resouceKey);
-            }
-        } else {
-            if (auto conn = getConn(appid, iter.key()->uid())) {
-                for (const QString &key : iter.value()) {
-                    emit conn->valueChanged(key);
-                }
-            } else {
-                qWarning() << "Invalid connection:" << getConnKey(appid, iter.key()->uid());
-            }
+        for (auto cache : users) {
+            if (file->value(key, cache) != candidate->value(key, cache))
+                userChanges[getConnKey(appid, cache->uid())].append(key);
         }
     }
-    qDebug(cfLog()) << "Those key's value changed:" << cacheChangedValues;
 
+    // Repair the copy that will be published, not the outgoing global cache.
+    if (repairCache(candidate->globalCache(), oldMeta, newMeta) && m_syncRequestCache)
+        m_syncRequestCache->pushRequest(ConfigSyncRequestCache::globalKey(resourceKey));
+    for (auto cache : users) {
+        if (repairCache(cache, oldMeta, newMeta) && m_syncRequestCache)
+            m_syncRequestCache->pushRequest(ConfigSyncRequestCache::userKey(getConnKey(appid, cache->uid())));
+    }
+    m_files[resourceKey] = candidate.release();
+    delete file;
+
+    for (const auto &key : std::as_const(globalChanges))
+        doGlobalValueChanged(key, resourceKey);
+    for (auto it = userChanges.cbegin(); it != userChanges.cend(); ++it) {
+        for (const auto &key : it.value())
+            notifyUserChange(it.key(), key);
+    }
     return true;
 }
 
@@ -200,24 +200,31 @@ void DSGConfigResource::onReleaseChanged(const ConnServiceName &service)
 
 bool DSGConfigResource::doSyncConfigCache(const ConfigCacheKey &key)
 {
+    bool ok = true;
     if (ConfigSyncRequestCache::isUserKey(key)) {
         const auto connKey = ConfigSyncRequestCache::getUserKey(key);
         if (auto cache = getCache(connKey)) {
-            qCDebug(cfLog()) << "Sync conn cache for user cache, key:" << key;
-            cache->save(m_localPrefix);
-            return true;
+            ok = cache->save(m_localPrefix);
+            // An earlier release may have retained its only dirty copy.
+            if (ok && !getConn(connKey) && !isGenericResourceConn(connKey))
+                delete m_caches.take(connKey);
         }
     } else if (ConfigSyncRequestCache::isGlobalKey(key)) {
-        const auto resourceKey = ConfigSyncRequestCache::getGlobalKey(key);
-        if (auto file = getFile(resourceKey)) {
-            qCDebug(cfLog()) << "Sync conn cache for global cache, key:" << key;
-            file->save(m_localPrefix);
-            return true;
-        }
+        if (auto file = getFile(ConfigSyncRequestCache::getGlobalKey(key)))
+            ok = file->save(m_localPrefix);
     } else {
-        qCWarning(cfLog()) << "It's not exist config cache key" << key;
+        return false;
     }
-    return false;
+
+    if (m_syncRequestCache) {
+        if (ok)
+            m_syncRequestCache->complete(key);
+        else
+            m_syncRequestCache->retry(key);
+    }
+    if (!ok)
+        qCWarning(cfLog) << "Failed to save cache" << key;
+    return ok;
 }
 
 bool DSGConfigResource::fallbackToGenericConfig() const
@@ -333,92 +340,57 @@ QList<DSGConfigConn *> DSGConfigResource::connsOfTheResource(const ResourceKey &
     return result;
 }
 
-void DSGConfigResource::onValueChanged(const QString &key)
+void DSGConfigResource::onUserValueChanged(const QString &key)
 {
-    if (auto conn = qobject_cast<DSGConfigConn*>(sender())) {
-        do {
-            const auto &resouceKey = getResourceKey(conn->key());
-            auto file = getFile(resouceKey);
-            // global field changed don't cause user field to save, but `valueChanged` signal is emit.
-            if (file && Q_UNLIKELY(file->meta()->flags(key).testFlag(DConfigFile::Global)))
-                break;
-
-            if (Q_LIKELY(m_syncRequestCache))
-                m_syncRequestCache->pushRequest(ConfigSyncRequestCache::userKey(conn->key()));
-        } while (false);
-
-        // to emit generic configuration's valueChanged if valueChanged is emited from generic configuration resource.
-        if (isGenericResourceConn(conn->key()))
-            doUpdateGenericConfigValueChanged(key, conn->key());
+    if (auto conn = qobject_cast<DSGConfigConn *>(sender())) {
+        if (m_syncRequestCache)
+            m_syncRequestCache->pushRequest(ConfigSyncRequestCache::userKey(conn->key()));
+        notifyUserChange(conn->key(), key);
     }
 }
 
-/*
-  \internal
-
-    \breaf update emit all app resource's valueChanged connected if noAppid configuration is changed.
-*/
-void DSGConfigResource::doUpdateGenericConfigValueChanged(const QString &key, const ConnKey &connKey)
+void DSGConfigResource::notifyUserChange(const ConnKey &connKey, const QString &key)
 {
-//    only generic configuration resource to emit generic configuration's valueChanged.
-    auto file = getFile(getResourceKey(connKey));
-    if (!file)
-        return;
+    if (auto conn = getConn(connKey))
+        emit conn->valueChanged(key);
 
-    const bool isGlobal = file->meta()->flags(key).testFlag(DConfigFile::Global);
+    if (!isGenericResourceConn(connKey))
+        return;
     const auto uid = getConnectionKey(connKey);
     for (auto conn : specificAppConns()) {
-        if (!conn->containsWithoutProp(key))
-            continue;
-
-        if (isGlobal && uid == getConnectionKey(conn->key())) {
-            doGlobalValueChanged(key, getResourceKey(conn->key()));
-        } else {
-            Q_EMIT conn->valueChanged(key);
-        }
+        if (uid == getConnectionKey(conn->key()) && conn->containsWithoutProp(key))
+            emit conn->valueChanged(key);
     }
 }
 
 void DSGConfigResource::doGlobalValueChanged(const QString &key, const ResourceKey &resourceKey)
 {
-    if (Q_LIKELY(m_syncRequestCache))
-        m_syncRequestCache->pushRequest(ConfigSyncRequestCache::globalKey(resourceKey));
-    // emit valueChanged of all conns for the resource.
-    for (auto conn : connsOfTheResource(resourceKey)) {
+    for (auto conn : connsOfTheResource(resourceKey))
         emit conn->valueChanged(key);
+
+    if (resourceKey == getResourceKey(VirtualInterAppId, m_key)) {
+        for (auto conn : specificAppConns()) {
+            if (conn->containsWithoutProp(key))
+                emit conn->valueChanged(key);
+        }
     }
 }
 
-/*
-  \internal
-
-    \breaf 重新解析缓存对象
-*/
-void DSGConfigResource::repareCache(DConfigCache *cache, DConfigMeta *oldMeta, DConfigMeta *newMeta)
+bool DSGConfigResource::repairCache(DConfigCache *cache, DConfigMeta *oldMeta, DConfigMeta *newMeta)
 {
-    const auto newMetaKeys = newMeta->keyList();
-    const auto oldMetaKeys = oldMeta->keyList();
-    const QSet<QString> &newKeyList = {newMetaKeys.begin(), newMetaKeys.end()};
-    const QSet<QString> &oldKeyList = {oldMetaKeys.begin(), oldMetaKeys.end()};
-
-    // 配置项已经被移除，oldMeta - newMeta，移除cache值
-    const auto subtractKeys = oldKeyList - (newKeyList);
-    for (const auto &key :subtractKeys) {
-        cache->remove(key);
-        qDebug(cfLog, "Cache removed because of meta item removed, resource:%s, uid:%d, key:%s.",
-               qPrintable(m_key), cache->uid(), qPrintable(key));
-    }
-    // 权限变化，ReadWrite -> ReadOnly，移除cache值
-    auto intersectKeys = newKeyList;
-    intersectKeys = intersectKeys.intersect(oldKeyList);
-    for(const auto &key :intersectKeys) {
-        if (newMeta->permissions(key) == DConfigFile::ReadOnly &&
-                oldMeta->permissions(key) == DConfigFile::ReadWrite) {
+    const auto newKeys = newMeta->keyList();
+    const QSet<QString> keys(newKeys.begin(), newKeys.end());
+    bool changed = false;
+    for (const auto &key : oldMeta->keyList()) {
+        if (!cache->value(key).isValid())
+            continue;
+        if (!keys.contains(key) || newMeta->permissions(key) == DConfigFile::ReadOnly
+                || oldMeta->flags(key).testFlag(DConfigFile::Global) != newMeta->flags(key).testFlag(DConfigFile::Global)) {
             cache->remove(key);
-            qDebug(cfLog, "Cache removed because of permissions changed from readwrite to readonly, resource:%s,uid:%d,key:%s.",
-                   qPrintable(m_key), cache->uid(), qPrintable(key));
+            changed = true;
         }
     }
+    return changed;
 }
 
 GenericResourceKey DSGConfigResource::key() const
@@ -426,29 +398,39 @@ GenericResourceKey DSGConfigResource::key() const
     return m_key;
 }
 
-void DSGConfigResource::removeConn(const ConnKey &connKey)
+void DSGConfigResource::detachConn(const ConnKey &key)
 {
-    if (auto conn = getConn(connKey)) {
-        m_conns.remove(connKey);
+    if (auto conn = m_conns.take(key)) {
+        if (qEnvironmentVariableIsEmpty("DSG_CONFIG_CONNECTION_DISABLE_DBUS")) {
+            auto bus = QDBusConnection::systemBus();
+            if (bus.objectRegisteredAt(conn->path()) == conn)
+                bus.unregisterObject(conn->path());
+        }
+        conn->disconnect(this);
         conn->deleteLater();
     }
+}
 
-    if (auto cache = getCache(connKey)) {
-        cache->save(m_localPrefix);
-        m_caches.remove(connKey);
-        delete cache;
+void DSGConfigResource::discardUser(uint uid)
+{
+    for (const auto &key : getConnectionsByUid(uid))
+        detachConn(key);
+    // Fallback caches do not necessarily have a Manager of their own.
+    for (const auto &key : m_caches.keys()) {
+        if (getConnectionKey(key) == uid)
+            delete m_caches.take(key);
     }
+}
+
+void DSGConfigResource::removeConn(const ConnKey &connKey)
+{
+    detachConn(connKey);
+    if (doSyncConfigCache(ConfigSyncRequestCache::userKey(connKey)))
+        delete m_caches.take(connKey);
 
     const auto resourceKey = getResourceKey(connKey);
-    if (auto file = getFile(resourceKey)) {
-        if (!cacheExist(resourceKey)) {
-            file->save(m_localPrefix);
-            m_files.remove(resourceKey);
-            delete file;
-        }
-    }
-
-    qDebug(cfLog, "Removed connection:%s, remaining %d connection.", qPrintable(connKey), m_conns.count());
+    if (!cacheExist(resourceKey) && doSyncConfigCache(ConfigSyncRequestCache::globalKey(resourceKey)))
+        delete m_files.take(resourceKey);
 }
 
 bool DSGConfigResource::isEmptyConn() const
@@ -456,31 +438,37 @@ bool DSGConfigResource::isEmptyConn() const
     return m_conns.count() <= 0;
 }
 
-void DSGConfigResource::save()
+bool DSGConfigResource::save()
 {
-    qDebug(cfLog, "Save resource's cache for [%s], and cache count:%d", qPrintable(m_key), m_caches.count());
-    for (auto item : m_files)
-        item->save(m_localPrefix);
-
-    for (auto item : m_caches)
-        item->save(m_localPrefix);
+    bool ok = true;
+    for (const auto &key : m_files.keys()) {
+        if (!doSyncConfigCache(ConfigSyncRequestCache::globalKey(key)))
+            ok = false;
+    }
+    for (const auto &key : m_caches.keys()) {
+        if (!doSyncConfigCache(ConfigSyncRequestCache::userKey(key)))
+            ok = false;
+    }
+    return ok;
 }
 
-void DSGConfigResource::save(const QString &appid)
+bool DSGConfigResource::save(const QString &appid)
 {
-    const auto &resourceKey = getResourceKey(appid, m_key);
-    if (auto file = getFile(resourceKey))
-        file->save(m_localPrefix);
-
-    for (auto item : cachesOfTheResource(resourceKey)) {
-        item->save(m_localPrefix);
+    const auto resourceKey = getResourceKey(appid, m_key);
+    bool ok = doSyncConfigCache(ConfigSyncRequestCache::globalKey(resourceKey));
+    for (auto cache : cachesOfTheResource(resourceKey)) {
+        if (!doSyncConfigCache(ConfigSyncRequestCache::userKey(getConnKey(appid, cache->uid()))))
+            ok = false;
     }
+    return ok;
 }
 
 void DSGConfigResource::onGlobalValueChanged(const QString &key)
 {
     if (auto conn = qobject_cast<DSGConfigConn*>(sender())) {
         const auto &resourceKey = getResourceKey(conn->key());
+        if (m_syncRequestCache)
+            m_syncRequestCache->pushRequest(ConfigSyncRequestCache::globalKey(resourceKey));
         doGlobalValueChanged(key, resourceKey);
     }
 }

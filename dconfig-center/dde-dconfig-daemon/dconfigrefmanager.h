@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QMap>
 #include <QTimer>
+#include <QElapsedTimer>
 
 class ResourceRef;
 class ServiceRef;
@@ -21,6 +22,7 @@ public:
     ~RefManager();
 
     void destroy();
+    void discardUser(uint uid);
 
     void refResource(const ConnServiceName &service, const ConnKey &resource);
 
@@ -66,7 +68,8 @@ private:
     // 延迟释放
     int m_delayReleaseTime;
     QMap<ConnKey, QTimer *> m_delayReleaseingConns;
-    ObjectPool<QTimer> m_timerPool;
+    QMap<ConnKey, QElapsedTimer> m_idleSince;
+    void cancelRelease(const ConnKey &key);
 };
 
 struct ConfigSyncBatchRequest
@@ -83,6 +86,9 @@ public:
 
     void pushRequest(const ConfigCacheKey& key);
     void clear();
+    void discardUser(uint uid);
+    void retry(const ConfigCacheKey &key);
+    void complete(const ConfigCacheKey &key);
 
     static ConfigCacheKey globalKey(const ResourceKey &key);
     static ConfigCacheKey userKey(const ConnKey &key);
@@ -106,8 +112,15 @@ protected:
 private:
     void customRequest();
 
-    QBasicTimer *m_syncTimer = nullptr;
+    void schedule(const ConfigCacheKey &key, int delay);
+    void armTimer();
+
+    QBasicTimer m_syncTimer;
+    QElapsedTimer m_clock;
+    QMap<QPair<qint64, quint64>, ConfigCacheKey> m_schedule;
+    quint64 m_sequence = 0;
     QSet<ConfigCacheKey> m_configCacheKeys;
+    QHash<ConfigCacheKey, int> m_failures;
     int m_delaySyncTime;
     int m_batchCount;
 };

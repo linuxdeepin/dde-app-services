@@ -103,10 +103,8 @@ RefManager::RefManager(QObject *parent)
     : QObject(parent),
       m_delayReleaseTime(30000) // 30s
 {
-    m_timerPool.setInitFunc([](QTimer* timer){
-        timer->setSingleShot(true);
-    });
 }
+
 RefManager::~RefManager()
 {
     destroy();
@@ -117,7 +115,9 @@ RefManager::~RefManager()
  */
 void RefManager::destroy()
 {
-    m_timerPool.clear();
+    qDeleteAll(m_delayReleaseingConns);
+    m_delayReleaseingConns.clear();
+    m_idleSince.clear();
     qDeleteAll(services);
     services.clear();
     qDeleteAll(resources);
@@ -131,6 +131,7 @@ void RefManager::destroy()
  */
 void RefManager::refResource(const ConnServiceName &service, const ConnKey &resource)
 {
+    cancelRelease(resource);
     auto serviceRef = getOrCreateService(service);
     auto resourceRef = getOrCreateResource(resource);
 
@@ -155,7 +156,7 @@ void RefManager::derefResource(const ConnServiceName &service, const ConnKey &re
     }
     auto resourceRef = resources.value(resource);
 
-    if (resourceRef->deref(serviceRef)) {
+    if (resourceRef->count(serviceRef) > 0 && resourceRef->deref(serviceRef)) {
         deleteResource({resourceRef});
     }
 }
@@ -199,16 +200,32 @@ void RefManager::setDelayReleaseTime(const int ms)
         qCWarning(cfLog, "It maybe consume resources too much when delayReleaseTime too long , recommand less %d min.", TimeOut);
     }
 
-    for (auto timer : m_delayReleaseingConns.values()) {
-        // Recalculate remainingTime, to stop the timer when remainingTime less 0.
-        int newRemainingTime = ms - timer->remainingTime();
-        if (newRemainingTime > 0) {
-            qCDebug(cfLog, "Reduce remaining time %d ms.", newRemainingTime);
-            timer->start(newRemainingTime);
-        } else {
-            qCDebug(cfLog, "Stop Early %d ms.", std::abs(newRemainingTime));
-            timer->stop();
-        }
+    for (auto it = m_delayReleaseingConns.cbegin(); it != m_delayReleaseingConns.cend(); ++it) {
+        const auto elapsed = m_idleSince.value(it.key()).elapsed();
+        it.value()->start(int(qMax<qint64>(0, ms - elapsed)));
+    }
+}
+
+void RefManager::cancelRelease(const ConnKey &key)
+{
+    if (auto timer = m_delayReleaseingConns.take(key)) {
+        timer->stop();
+        timer->deleteLater();
+        m_idleSince.remove(key);
+    }
+}
+
+void RefManager::discardUser(uint uid)
+{
+    for (const auto &key : resources.keys()) {
+        if (getConnectionKey(key) != uid)
+            continue;
+        cancelRelease(key);
+        auto ref = resources.take(key);
+        for (auto service : ref->services.keys())
+            ref->reset(service);
+        // Normal release would save the user's cache again.
+        delete ref;
     }
 }
 
@@ -390,64 +407,97 @@ void RefManager::doDeleteResource(const QList<ResourceRef *> &deleteResources)
 void RefManager::delayDeleteResource(const QList<ResourceRef *> &deleteResources)
 {
     for (auto resourceRef : deleteResources) {
-        const ConnKey &resource = resourceRef->resource;
-
-        QTimer *timer = nullptr;
-        // 没有引用时，延迟删除连接
-        if (m_delayReleaseingConns.contains(resource)) {
-            timer = m_delayReleaseingConns.value(resource);
-        } else {
-            timer = m_timerPool.pull();
-            QObject::disconnect(timer, &QTimer::timeout, nullptr, nullptr);
-            QObject::connect(timer, &QTimer::timeout, this, [this, resource, timer](){
-                m_timerPool.push(timer);
-                m_delayReleaseingConns.remove(resource);
-                auto resourceRef = resources.value(resource);
-                if (resourceRef && resourceRef->release()) {
-                    qCDebug(cfLog, "Resource[%s] removing.", qPrintable(resourceRef->resource));
-                    doDeleteResource({resourceRef});
-                }
-            });
-            m_delayReleaseingConns.insert(resource, timer);
-        }
+        const ConnKey key = resourceRef->resource;
+        auto timer = new QTimer(this);
+        timer->setSingleShot(true);
+        timer->setTimerType(Qt::PreciseTimer);
+        connect(timer, &QTimer::timeout, this, [this, key, timer] {
+            if (m_delayReleaseingConns.value(key) != timer)
+                return;
+            cancelRelease(key);
+            auto ref = resources.value(key);
+            if (ref && ref->release())
+                doDeleteResource({ref});
+        });
+        m_delayReleaseingConns.insert(key, timer);
+        m_idleSince[key].start();
         timer->start(m_delayReleaseTime);
     }
 }
 
 ConfigSyncRequestCache::ConfigSyncRequestCache(QObject *parent)
-    : QObject (parent)
-    , m_syncTimer(new QBasicTimer())
+    : QObject(parent)
     , m_delaySyncTime(3000)
     , m_batchCount(20)
 {
+    m_clock.start();
 }
 
-ConfigSyncRequestCache::~ConfigSyncRequestCache()
-{
-    clear();
-
-    delete m_syncTimer;
-    m_syncTimer = nullptr;
-}
+ConfigSyncRequestCache::~ConfigSyncRequestCache() = default;
 
 void ConfigSyncRequestCache::pushRequest(const ConfigCacheKey &key)
+{
+    schedule(key, m_delaySyncTime);
+}
+
+void ConfigSyncRequestCache::schedule(const ConfigCacheKey &key, int delay)
 {
     if (m_configCacheKeys.contains(key))
         return;
 
-    qCDebug(cfLog()) << "Push syncConfigRequest key:" << key;
     m_configCacheKeys.insert(key);
-    if (!m_syncTimer->isActive()) {
-        m_syncTimer->start(m_delaySyncTime, this);
+    const auto slot = qMakePair(m_clock.elapsed() + delay, ++m_sequence);
+    m_schedule.insert(slot, key);
+    if (m_schedule.firstKey() == slot)
+        armTimer();
+}
+
+void ConfigSyncRequestCache::armTimer()
+{
+    m_syncTimer.stop();
+    if (!m_schedule.isEmpty()) {
+        const auto remaining = m_schedule.firstKey().first - m_clock.elapsed();
+        m_syncTimer.start(int(qMax<qint64>(0, remaining)), Qt::PreciseTimer, this);
     }
+}
+
+void ConfigSyncRequestCache::retry(const ConfigCacheKey &key)
+{
+    if (m_configCacheKeys.contains(key))
+        return;
+    auto &attempt = m_failures[key];
+    const qint64 delay = qint64(qMax(1, m_delaySyncTime)) << attempt;
+    attempt = qMin(attempt + 1, 15);
+    schedule(key, int(qMin<qint64>(30000, delay)));
+}
+
+void ConfigSyncRequestCache::complete(const ConfigCacheKey &key)
+{
+    // Explicit sync must not suppress an already scheduled subpath refresh.
+    m_failures.remove(key);
+}
+
+void ConfigSyncRequestCache::discardUser(uint uid)
+{
+    for (auto it = m_schedule.begin(); it != m_schedule.end();) {
+        const auto key = it.value();
+        if (isUserKey(key) && getConnectionKey(getUserKey(key)) == uid) {
+            m_configCacheKeys.remove(key);
+            m_failures.remove(key);
+            it = m_schedule.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    armTimer();
 }
 
 void ConfigSyncRequestCache::clear()
 {
+    m_syncTimer.stop();
     m_configCacheKeys.clear();
-
-    if (m_syncTimer->isActive())
-        m_syncTimer->stop();
+    m_schedule.clear();
+    m_failures.clear();
 }
 
 static const QString ConfigSyncRequestCacheGlobalPrefix("g-");
@@ -494,7 +544,7 @@ int ConfigSyncRequestCache::delaySyncTime() const
 
 void ConfigSyncRequestCache::setDelaySyncTime(const int time)
 {
-    m_delaySyncTime = time;
+    m_delaySyncTime = qMax(0, time);
 }
 
 int ConfigSyncRequestCache::batchCount() const
@@ -504,32 +554,28 @@ int ConfigSyncRequestCache::batchCount() const
 
 void ConfigSyncRequestCache::setBatchCount(const int count)
 {
-    m_batchCount = count;
+    m_batchCount = qMax(1, count);
 }
 
 void ConfigSyncRequestCache::timerEvent(QTimerEvent *event)
 {
-    if (event->timerId() == m_syncTimer->timerId()) {
+    if (event->timerId() == m_syncTimer.timerId())
         customRequest();
-
-        if (m_configCacheKeys.isEmpty())
-            m_syncTimer->stop();
-    }
-
-    return QObject::timerEvent(event);
+    else
+        QObject::timerEvent(event);
 }
 
 void ConfigSyncRequestCache::customRequest()
 {
-    if (!m_configCacheKeys.isEmpty()) {
-        ConfigSyncBatchRequest request;
-        int i = 0;
-        for (auto iter = m_configCacheKeys.begin(); iter != m_configCacheKeys.end() && i < m_batchCount; i++) {
-            request.data << *iter;
-            iter = m_configCacheKeys.erase(iter);
-        }
-        qCDebug(cfLog, "Start sync config cache, syncConfigRequest count:%d, elapsed count:%d",
-                request.data.count(), m_configCacheKeys.count());
-        Q_EMIT syncConfigRequest(request);
+    ConfigSyncBatchRequest request;
+    const auto now = m_clock.elapsed();
+    while (!m_schedule.isEmpty() && request.data.size() < m_batchCount && m_schedule.firstKey().first <= now) {
+        auto it = m_schedule.begin();
+        request.data.append(it.value());
+        m_configCacheKeys.remove(it.value());
+        m_schedule.erase(it);
     }
+    armTimer();
+    if (!request.data.isEmpty())
+        Q_EMIT syncConfigRequest(request);
 }

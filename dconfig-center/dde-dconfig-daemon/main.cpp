@@ -10,24 +10,37 @@
 #include "dconfigserver.h"
 
 #include <csignal>
+#include <QSocketNotifier>
+#include <QScopeGuard>
+#include <sys/signalfd.h>
+#include <unistd.h>
 
-static void exitApp(int signal)
-{
-    qInfo() << "App exited due to receiving signal" << signal;
-    QCoreApplication::exit(1);
-}
 int main(int argc, char *argv[])
 {
-    // 异常处理，调用QCoreApplication::exit，使DSGConfigServer正常析构。
-    struct sigaction sa;
-    sa.sa_handler = exitApp;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;
-
-    sigaction(SIGTERM, &sa, nullptr);
-    sigaction(SIGINT, &sa, nullptr);
+    // Block before Qt starts worker threads. Only the event loop may run
+    // shutdown handlers and flush the remaining configuration caches.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) {
+        qErrnoWarning("Cannot block termination signals");
+        return 1;
+    }
+    const int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (fd < 0) {
+        qErrnoWarning("Cannot create signal descriptor");
+        return 1;
+    }
+    const auto closeFd = qScopeGuard([fd] { close(fd); });
 
     QCoreApplication a(argc, argv);
+    QSocketNotifier notifier(fd, QSocketNotifier::Read);
+    QObject::connect(&notifier, &QSocketNotifier::activated, &a, [fd] {
+        signalfd_siginfo info;
+        if (read(fd, &info, sizeof(info)) == sizeof(info))
+            QCoreApplication::quit();
+    });
     a.setOrganizationName("deepin");
     a.setApplicationName("dde-dconfig-daemon");
 

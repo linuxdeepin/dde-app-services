@@ -300,8 +300,8 @@ TEST_F(ut_DConfigResource, connsOfTheResourceEmptyForNonExistent) {
     ASSERT_TRUE(conns.isEmpty());
 }
 
-// Coverage-9: repareCache
-TEST_F(ut_DConfigResource, repareCacheSameMetaPreservesKeys) {
+// Coverage-9: repairCache
+TEST_F(ut_DConfigResource, repairCacheSameMetaPreservesKeys) {
     resource->load(APP_ID);
     resource->createConn(APP_ID, TestUid);
     auto connKey = resource->getConnKey(APP_ID, TestUid);
@@ -311,7 +311,7 @@ TEST_F(ut_DConfigResource, repareCacheSameMetaPreservesKeys) {
     ASSERT_NE(file, nullptr);
     auto meta = file->meta();
     auto keysBefore = cache->keyList();
-    resource->repareCache(cache, meta, meta);
+    resource->repairCache(cache, meta, meta);
     auto keysAfter = cache->keyList();
     ASSERT_EQ(keysAfter.size(), keysBefore.size());
 }
@@ -400,20 +400,12 @@ TEST_F(ut_DConfigResource, saveWithAppidPreservesData) {
 TEST_F(ut_DConfigResource, reparseExistingResource) {
     resource->load(APP_ID);
     resource->createConn(APP_ID, TestUid);
-    // reparse() calls newMeta->load() with empty localPrefix, using DSG_DATA_DIRS.
-    // Override to LocalPrefix so the meta file is found by reparse.
-    EnvGuard localDsgDir;
-    localDsgDir.set("DSG_DATA_DIRS", (LocalPrefix + "/usr/share/dsg").toLocal8Bit());
     ASSERT_TRUE(resource->reparse(APP_ID));
 }
 
 TEST_F(ut_DConfigResource, reparseMetaLoadFailureReturnsFalse) {
     resource->load(APP_ID);
     resource->createConn(APP_ID, TestUid);
-    // reparse() calls newMeta->load() with empty localPrefix, using DSG_DATA_DIRS.
-    // Override to LocalPrefix so reparse looks for meta in the test fixtures.
-    EnvGuard localDsgDir;
-    localDsgDir.set("DSG_DATA_DIRS", (LocalPrefix + "/usr/share/dsg").toLocal8Bit());
     QString appMetaPath = configPath();
     QString genericMetaPath = noAppIdConfigPath();
     MetaFileGuard appGuard(appMetaPath);
@@ -437,10 +429,6 @@ TEST_F(ut_DConfigResource, reparseWithRemovedKeyRemovesFromCache) {
     resource->load(APP_ID);
     auto conn = resource->createConn(APP_ID, TestUid);
     ASSERT_TRUE(conn);
-    // reparse() calls newMeta->load() with empty localPrefix, using DSG_DATA_DIRS.
-    // Override to LocalPrefix so reparse finds the modified meta file.
-    EnvGuard localDsgDir;
-    localDsgDir.set("DSG_DATA_DIRS", (LocalPrefix + "/usr/share/dsg").toLocal8Bit());
     conn->setValue("canExit", QDBusVariant{false});
     ASSERT_EQ(conn->value("canExit").variant(), false);
     QString metaPath = configPath();
@@ -468,10 +456,6 @@ TEST_F(ut_DConfigResource, reparseWithPermissionChangeRemovesFromCache) {
     resource->load(APP_ID);
     auto conn = resource->createConn(APP_ID, TestUid);
     ASSERT_TRUE(conn);
-    // reparse() calls newMeta->load() with empty localPrefix, using DSG_DATA_DIRS.
-    // Override to LocalPrefix so reparse finds the modified meta file.
-    EnvGuard localDsgDir;
-    localDsgDir.set("DSG_DATA_DIRS", (LocalPrefix + "/usr/share/dsg").toLocal8Bit());
     conn->setValue("canExit", QDBusVariant{false});
     ASSERT_EQ(conn->value("canExit").variant(), false);
     QString metaPath = configPath();

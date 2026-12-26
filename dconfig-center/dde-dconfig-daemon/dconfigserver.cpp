@@ -15,6 +15,8 @@
 #include <QDir>
 #include <QFile>
 #include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
 
 #include "configmanager_adaptor.h"
 #include "dconfigcatalog.h"
@@ -36,9 +38,8 @@ static void registerMetaType ()
 }
 
 DSGConfigServer::DSGConfigServer(QObject *parent)
-    :QObject (parent),
-      m_watcher(nullptr),
-      m_internalCatalog(new DSGConfigCatalog(this))
+    : QObject(parent)
+    , m_internalCatalog(new DSGConfigCatalog(this))
     , m_refManager(new RefManager(this))
     , m_syncRequestCache(new ConfigSyncRequestCache(this))
 {
@@ -50,12 +51,13 @@ DSGConfigServer::DSGConfigServer(QObject *parent)
 
 DSGConfigServer::~DSGConfigServer()
 {
-    qInfo() << "Destory DSGConfigServer and try to release resources.";
     exit();
 }
 
 void DSGConfigServer::exit()
 {
+    if (m_watcher)
+        m_watcher->setWatchedServices({});
     m_refManager->destroy();
     qDeleteAll(m_resources);
     m_resources.clear();
@@ -165,60 +167,34 @@ void DSGConfigServer::setLogRules(const QString &rules)
  */
 void DSGConfigServer::removeUserData(const uint &uid)
 {
-    qCInfo(cfLog()) << QString("Starting to remove user data for UID %1").arg(uid);
-
-    // 收集要删除的连接
-    QList<ConnKey> connectionsToRemove;
-    for (auto iter = m_resources.begin(); iter != m_resources.end(); ++iter) {
-        auto resource = iter.value();
-        if (!resource)
-            continue;
-
-        // 获取该用户在此资源中的所有连接
-        const QList<ConnKey> userConnections = resource->getConnectionsByUid(uid);
-        connectionsToRemove.append(userConnections);
-
-        for (const ConnKey &connKey : userConnections) {
-            qCDebug(cfLog()) << QString("Found connection to remove: %1").arg(connKey);
-        }
+    m_blockedUsers.insert(uid);
+    m_refManager->discardUser(uid);
+    m_syncRequestCache->discardUser(uid);
+    for (auto resource : m_resources.values()) {
+        resource->discardUser(uid);
+        releaseIfIdle(resource);
     }
 
-    // 逐个删除连接和相关数据
-    int removedCount = 0;
-    for (const ConnKey &connKey : connectionsToRemove) {
-        const GenericResourceKey &resourceKey = getGenericResourceKey(connKey);
-        auto resource = m_resources.value(resourceKey);
-        if (resource) {
-            // 删除连接，这会自动保存并删除相关的缓存和配置文件
-            resource->removeConn(connKey);
-            removedCount++;
-
-            qCInfo(cfLog()) << QString("Removed connection: %1").arg(connKey);
-
-            // 如果资源没有更多连接，清理资源
-            if (resource->isEmptyConn()) {
-                qCInfo(cfLog()) << QString("Removing empty resource: %1").arg(resourceKey);
-                m_resources.remove(resourceKey);
-                resource->deleteLater();
-            }
-        }
-        }
-
-    // 删除文件系统中的用户配置目录
-    const QString userConfigBasePath = QString("%1/%2").arg(m_localPrefix).arg(configPrefixPath());
-    if (!userConfigBasePath.isEmpty()) {
-        const QString userCacheDir = QString("%1/%2").arg(userConfigBasePath).arg(uid);
-        QDir cacheDir(userCacheDir);
-        if (cacheDir.exists()) {
-            if (cacheDir.removeRecursively()) {
-                qCInfo(cfLog()) << QString("Removed user cache directory: %1").arg(userCacheDir);
-            } else {
-                qCWarning(cfLog()) << QString("Failed to remove user cache directory: %1").arg(userCacheDir);
-            }
-        }
+    const auto prefix = configPrefixPath();
+    const auto path = QDir::cleanPath(m_localPrefix + "/" + prefix + "/" + QString::number(uid));
+    // Only ENOENT means "already gone". Denied access or an invalid
+    // parent must not unblock this UID while old data may still exist.
+    struct stat st;
+    const bool absent = ::lstat(QFile::encodeName(path).constData(), &st) != 0;
+    const int errorCode = errno;
+    const bool validPrefix = QDir::isAbsolutePath(prefix) && QDir::cleanPath(prefix) != "/";
+    const bool removed = validPrefix && (absent ? errorCode == ENOENT
+                                                : S_ISDIR(st.st_mode) && QDir(path).removeRecursively());
+    if (!removed) {
+        const QString error = QString("Cannot remove configuration directory for UID %1").arg(uid);
+        qCWarning(cfLog) << error;
+        if (calledFromDBus())
+            sendErrorReply(QDBusError::Failed, error);
+        return;
     }
-
-    qCInfo(cfLog()) << QString("Successfully removed %1 connections for user UID %2").arg(removedCount).arg(uid);
+    m_blockedUsers.remove(uid);
+    if (m_enableExit && m_blockedUsers.isEmpty() && m_resources.isEmpty())
+        Q_EMIT tryExit();
 }
 
 void DSGConfigServer::setLocalPrefix(const QString &localPrefix)
@@ -246,9 +222,15 @@ int DSGConfigServer::resourceSize() const
  */
 QDBusObjectPath DSGConfigServer::acquireManager(const QString &appid, const QString &name, const QString &subpath)
 {
-    const auto &service = calledFromDBus() ? message().service() : "test.service";
-    const uint &uid = calledFromDBus() ? connection().interface()->serviceUid(service).value() : TestUid;
-    return acquireManagerV2(uid, appid, name, subpath);
+    if (!calledFromDBus())
+        return acquireManagerV2(TestUid, appid, name, subpath);
+
+    const QDBusReply<uint> uid = connection().interface()->serviceUid(message().service());
+    if (!uid.isValid()) {
+        sendErrorReply(QDBusError::AccessDenied, "Cannot determine caller UID");
+        return {};
+    }
+    return acquireManagerV2(uid.value(), appid, name, subpath);
 }
 
 /*!
@@ -259,8 +241,24 @@ QDBusObjectPath DSGConfigServer::acquireManager(const QString &appid, const QStr
  \a 配置文件子目录
  \return
  */
-QDBusObjectPath DSGConfigServer::acquireManagerV2(const uint &uid, const QString &appid, const QString &name, const QString &subpath)
+QDBusObjectPath DSGConfigServer::acquireManagerV2(const uint &uid, const QString &appid, const QString &name, const QString &requestedSubpath)
 {
+    const auto invalidSegment = [](const QString &part) {
+        return part.isEmpty() || part == "." || part == ".." || part.contains('/');
+    };
+    const QString subpath = requestedSubpath == "/" ? QString() : requestedSubpath;
+    const auto parts = subpath.mid(1).split('/');
+    if (invalidSegment(name) || appid == VirtualInterAppId || (!appid.isEmpty() && invalidSegment(appid))
+            || (!subpath.isEmpty() && (!subpath.startsWith('/') || std::any_of(parts.cbegin(), parts.cend(), invalidSegment)))) {
+        if (calledFromDBus())
+            sendErrorReply(QDBusError::InvalidArgs, "Invalid configuration identity");
+        return {};
+    }
+    if (m_blockedUsers.contains(uid)) {
+        if (calledFromDBus())
+            sendErrorReply(QDBusError::Failed, "User data cleanup pending");
+        return {};
+    }
     struct passwd *pw = getpwuid(uid);
     if (!pw) {
         QString errorMsg = QString("User with UID %1 does not exist.").arg(uid);
@@ -345,16 +343,17 @@ void DSGConfigServer::onReleaseResource(const ConnKey &connKey)
     qCInfo(cfLog, "Remove connection:%s", qPrintable(connKey));
     resource->removeConn(connKey);
 
-    if (resource->isEmptyConn()) {
-        qCInfo(cfLog, "Remove resource:%s", qPrintable(resourceKey));
+    releaseIfIdle(resource);
+}
 
-        m_resources.remove(resourceKey);
-        resource->deleteLater();
-
-        if (m_enableExit) {
-            Q_EMIT tryExit();
-        }
-    }
+void DSGConfigServer::releaseIfIdle(DSGConfigResource *resource)
+{
+    if (!resource->isEmptyConn() || !resource->save())
+        return;
+    m_resources.remove(resource->key());
+    resource->deleteLater();
+    if (m_enableExit && m_blockedUsers.isEmpty())
+        Q_EMIT tryExit();
 }
 
 void DSGConfigServer::onTryExit()
@@ -380,7 +379,9 @@ void DSGConfigServer::doSyncConfigCache(const ConfigSyncBatchRequest &request)
         const auto genericResourceKey = getGenericResourceKeyByResourceKey(resourceKey);
         if (auto resource = m_resources.value(genericResourceKey)) {
             const bool syncSuccessful = resource->doSyncConfigCache(key);
-            if (!refreshAll && syncSuccessful) {
+            if (syncSuccessful && resource->isEmptyConn())
+                releaseIfIdle(resource);
+            else if (!refreshAll && syncSuccessful) {
                 if (auto conn = resource->getConn(ConfigSyncRequestCache::getUserKey(key)))
                     userConnections.append(conn);
             }
@@ -421,41 +422,43 @@ ConfigureId DSGConfigServer::getConfigureIdByPath(const QString &path)
     return ConfigureId();
 }
 
-static bool isPathInDirectory(const QString &path, const QString &dir) {
-    const QDir targetDir(dir);
-    QDir currentDir(path);
-    while (currentDir != targetDir && !currentDir.isRoot()) {
-        if (!currentDir.cdUp()) {
-            return false;
-        }
-    }
-
-    return (currentDir == targetDir);
-}
-
 bool DSGConfigServer::isConfigurePath(const QString &path, const QString &appId) const
 {
-    QStringList dirs;
-    const QStringList metaDirs = DConfigMeta::genericMetaDirs(m_localPrefix);
-    dirs << metaDirs;
-
+    auto dirs = DConfigMeta::genericMetaDirs(m_localPrefix);
     if (!appId.isEmpty())
         dirs << DConfigMeta::applicationMetaDirs(m_localPrefix, appId);
+    dirs << m_localPrefix + "/etc/dsg/configs/overrides";
 
-    QStringList overrideDirs {
-        QString("%1/etc/dsg/configs/overrides").arg(m_localPrefix)
-    };
-    for (const auto dir : metaDirs) {
-        overrideDirs << QString("%1/%2/overrides").arg(m_localPrefix).arg(dir);
-    }
-    dirs << overrideDirs;
-
-    for (const auto dir: dirs) {
-        if (isPathInDirectory(path, dir)) {
+    // Deleted paths and their parent directories may no longer exist.
+    const auto absolute = QFileInfo(path).absoluteFilePath();
+    for (const auto &dir : std::as_const(dirs)) {
+        if (absolute.startsWith(QDir(dir).absolutePath() + "/"))
             return true;
-        }
     }
     return false;
+}
+
+QSet<QString> DSGConfigServer::reparsePaths(const QSet<QString> &paths)
+{
+    QHash<QString, QSet<QString>> candidates;
+    for (const auto &path : paths) {
+        const auto id = getConfigureIdByPath(path);
+        if (id.isInValid())
+            continue;
+        candidates[id.resource].insert(path);
+        // overrides/name/subpath/file.json may be a generic override.
+        if (path.contains("/configs/overrides/") && !id.appid.isEmpty())
+            candidates[id.appid].insert(path);
+    }
+
+    QSet<QString> failed;
+    for (auto it = m_resources.cbegin(); it != m_resources.cend(); ++it) {
+        // A parent file can supply metadata to multiple active subpaths.
+        const auto name = it.key().section('/', 1, 1);
+        if (candidates.contains(name) && !it.value()->reparseAll())
+            failed.unite(candidates.value(name));
+    }
+    return failed;
 }
 
 /*!
@@ -476,16 +479,12 @@ std::optional<QString> DSGConfigServer::updateInternal(const QString &path)
         return QString("It's illegal resource [%1].").arg(path);
     }
 
-    const GenericResourceKey resourceKey = getGenericResourceKey(configureInfo.resource, configureInfo.subpath);
-    if (auto resource = resourceObject(resourceKey)) {
-        qCInfo(cfLog, "Updated the resouce:[%s], for the appid:[%s].",
-               qPrintable(resourceKey),
-               qPrintable(configureInfo.appid));
-        const auto &innerAppid = outerAppidToInner(configureInfo.appid);
-        if (!resource->reparse(innerAppid)) {
-            return QString("Update the resource path[%1] error.").arg(path);
-        }
+    const auto absolute = QFileInfo(path).absoluteFilePath();
+    if (!reparsePaths({absolute}).isEmpty()) {
+        m_failedPaths.insert(absolute);
+        return QString("Update the resource path[%1] error.").arg(path);
     }
+    m_failedPaths.remove(absolute);
     return std::nullopt;
 }
 
@@ -525,7 +524,14 @@ void DSGConfigServer::sync(const QString &path)
     if (auto resource = resourceObject(resourceKey)) {
         qCInfo(cfLog, "Sync the resouce:[%s], for the appid:[%s].", qPrintable(resourceKey), qPrintable(configureInfo.appid));
         const auto &innerAppid = outerAppidToInner(configureInfo.appid);
-        resource->save(innerAppid);
+        if (!resource->save(innerAppid)) {
+            const auto error = QString("Failed to save configuration %1").arg(path);
+            qCWarning(cfLog) << error;
+            if (calledFromDBus())
+                sendErrorReply(QDBusError::Failed, error);
+        } else {
+            releaseIfIdle(resource);
+        }
     }
 }
 
@@ -543,7 +549,7 @@ void DSGConfigServer::addConnWatchedService(const ConnServiceName & service)
         m_watcher = new QDBusServiceWatcher(this);
         m_watcher->setConnection(connection());
         m_watcher->setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
-        connect(m_watcher, &QDBusServiceWatcher::serviceUnregistered, [this](const QString &service){
+        connect(m_watcher, &QDBusServiceWatcher::serviceUnregistered, this, [this](const QString &service){
 
             qCInfo(cfLog, "Remove watchered service:%s", qPrintable(service));
             m_watcher->removeWatchedService(service);
@@ -551,10 +557,11 @@ void DSGConfigServer::addConnWatchedService(const ConnServiceName & service)
         });
     }
     if (!m_watcher->watchedServices().contains(service)) {
-        qCInfo(cfLog, "Add watchered service:%s, application:%s, user:%s.",
-                qPrintable(service),
-                qPrintable(getProcessNameByPid(connection().interface()->servicePid(service).value())),
-                qPrintable(getUserNameByUid(connection().interface()->serviceUid(service).value())));
+        const auto pid = connection().interface()->servicePid(service);
+        const auto uid = connection().interface()->serviceUid(service);
+        qCInfo(cfLog) << "Watching" << service
+                      << (pid.isValid() ? getProcessNameByPid(pid.value()) : QStringLiteral("unknown"))
+                      << (uid.isValid() ? getUserNameByUid(uid.value()) : QStringLiteral("unknown"));
         m_watcher->addWatchedService(service);
     }
 }
@@ -565,94 +572,48 @@ void DSGConfigServer::addConnWatchedService(const ConnServiceName & service)
  */
 void DSGConfigServer::reload()
 {
-    qCInfo(cfLog()) << "Reload configuration files";
-    
-    const auto lastSignatures = m_fileSignatures;
-    m_fileSignatures = allConfigureFileSignatures(m_localPrefix);
-
-    // Find changed files
-    auto diffConfigureFiles = [] (const QVector<FileSignature> &s1, const QVector<FileSignature> &s2) {
-        QStringList diffs;
-        for (const auto& item : std::as_const(s1)) {
-            auto iter = std::find_if(s2.cbegin(), s2.cend(), [&item](const FileSignature& other) {
-                return item.filePath == other.filePath;
-            });
-            if (iter == s2.end() || (iter->changeTime != item.changeTime || iter->size != item.size)) {
-                diffs << item.filePath;
-            }
-        }
-        return diffs;
-    };
-
-    QStringList changedFiles;
-    changedFiles << diffConfigureFiles(lastSignatures, m_fileSignatures);
-    changedFiles << diffConfigureFiles(m_fileSignatures, lastSignatures);
-
-    changedFiles.removeDuplicates();
-
-    if (changedFiles.isEmpty()) {
-        qCInfo(cfLog()) << "Reload completed, no files changed";
-        updateSubpaths();
-        return;
+    auto current = allConfigureFileSignatures(m_localPrefix);
+    QSet<QString> changed = m_failedPaths;
+    auto missing = m_fileSignatures.size();
+    for (auto it = current.cbegin(); it != current.cend(); ++it) {
+        const auto old = m_fileSignatures.constFind(it.key());
+        if (old != m_fileSignatures.cend())
+            --missing;
+        if (old == m_fileSignatures.cend() || old->size != it->size || old->changeTime != it->changeTime)
+            changed.insert(it.key());
     }
-
-    // Process changed files
-    int failedCount = 0;
-    for (const auto &file : std::as_const(changedFiles)) {
-        const auto errorMsg = updateInternal(file);
-        if (errorMsg) {
-            qCWarning(cfLog()) << "Reload failed to update file:" << file << ", reason:" << *errorMsg;
-            ++failedCount;
+    // The common case has no deletions and needs no second lookup pass.
+    if (missing) {
+        for (auto it = m_fileSignatures.cbegin(); it != m_fileSignatures.cend(); ++it) {
+            if (!current.contains(it.key()))
+                changed.insert(it.key());
         }
     }
+    m_fileSignatures.swap(current);
+    m_failedPaths = changed.isEmpty() ? QSet<QString>() : reparsePaths(changed);
+    if (!m_failedPaths.isEmpty())
+        qCWarning(cfLog) << "Pending configuration reloads:" << m_failedPaths.size();
 
-    qCInfo(cfLog()) << "Reload completed, processed" << changedFiles.size() << "files,"
-                    << failedCount << "failed";
     updateSubpaths();
-    Q_EMIT m_internalCatalog->configurationsChanged();
+    if (!changed.isEmpty())
+        Q_EMIT m_internalCatalog->configurationsChanged();
 }
 
-// Get all configuration file signatures
-QVector<DSGConfigServer::FileSignature> DSGConfigServer::allConfigureFileSignatures(const QString &localPrefix)
+QHash<QString, DSGConfigServer::FileSignature> DSGConfigServer::allConfigureFileSignatures(const QString &localPrefix)
 {
-    QVector<DSGConfigServer::FileSignature> signatures;
-
-    QStringList dirs;
-    // Get generic configuration directories
-    const QStringList metaDirs = DConfigMeta::genericMetaDirs(localPrefix);
-    dirs << metaDirs;
-
-    // Get override directories
-    QStringList overrideDirs {
-        QString("%1/etc/dsg/configs/overrides").arg(localPrefix)
-    };
-    for (const auto &dir : std::as_const(metaDirs)) {
-        overrideDirs << QString("%1/overrides").arg(dir);
-    }
-    dirs << overrideDirs;
-
-    for (const QString &dir : std::as_const(dirs)) {
-        if (!QDir(dir).exists())
-            continue;
-
-        QDirIterator iterator(dir, QStringList() << "*.json",
-                             QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
+    QHash<QString, FileSignature> signatures;
+    // Recursive traversal already includes overrides under each data directory.
+    auto dirs = DConfigMeta::genericMetaDirs(localPrefix);
+    dirs << localPrefix + "/etc/dsg/configs/overrides";
+    dirs.removeDuplicates();
+    for (const auto &dir : std::as_const(dirs)) {
+        QDirIterator iterator(dir, {"*.json"}, QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
         while (iterator.hasNext()) {
             iterator.next();
-            const QString filePath = iterator.fileInfo().absoluteFilePath();
-            
-            QFileInfo fileInfo(filePath);
-            if (fileInfo.exists()) {
-                DSGConfigServer::FileSignature signature;
-                signature.filePath = filePath;
-                signature.size = fileInfo.size();
-                signature.changeTime = fileInfo.metadataChangeTime(QTimeZone::UTC);
-
-                signatures << signature;
-            }
+            const auto info = iterator.fileInfo();
+            signatures.insert(info.absoluteFilePath(), FileSignature{info.size(), info.metadataChangeTime(QTimeZone::UTC)});
         }
     }
-
     return signatures;
 }
 
