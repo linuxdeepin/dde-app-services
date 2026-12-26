@@ -44,7 +44,7 @@ inline QString innerAppidToOuter(const QString &appid)
 }
 inline bool isGenericResourceConn(const ConnKey &connKey)
 {
-    return connKey.startsWith("/" + VirtualInterAppId);
+    return connKey.startsWith("/" + VirtualInterAppId + "/");
 }
 inline ResourceKey getResourceKey(const QString &appid, const GenericResourceKey &key)
 {
@@ -198,8 +198,8 @@ inline QString getProcessNameByPid(const uint pid)
     const QString cmdlinePath = QString("/proc/%1/cmdline").arg(pid);
     QFile file(cmdlinePath);
     if (file.open(QIODevice::ReadOnly)) {
-        const QByteArray &name = file.readLine();
-        const QString cmd = name.split('\0').join(" ").trimmed();
+        const QByteArray name = file.read(4096);
+        const QString cmd = QString::fromLocal8Bit(name.constData()).trimmed();
         if (!cmd.isEmpty())
             return cmd;
     }
@@ -213,11 +213,10 @@ inline QString getProcessNameByPid(const uint pid)
 inline QString getUserNameByUid(const uint uid)
 {
 #ifdef Q_OS_LINUX
-    passwd *passwd = getpwuid(uid);
-    return QString::fromLocal8Bit(passwd->pw_name);
-#else // Q_OS_LINUX
-    return QString::number(uid);
+    if (const auto *entry = getpwuid(uid))
+        return QString::fromLocal8Bit(entry->pw_name);
 #endif
+    return QString::number(uid);
 }
 
 /*!

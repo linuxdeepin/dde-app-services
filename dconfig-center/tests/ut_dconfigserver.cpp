@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include <QBuffer>
+#include <QDBusConnection>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
@@ -542,22 +543,6 @@ TEST_F(ut_DConfigServer, reloadAfterInitialize) {
 
 // P1-3: reload with file change detects new key
 TEST_F(ut_DConfigServer, reloadWithFileChange) {
-    // reparse() (called by updateInternal inside reload()) invokes
-    // newMeta->load() WITHOUT passing m_localPrefix, so it resolves the meta
-    // file path via genericMetaDirs("") which reads DSG_DATA_DIRS directly.
-    // Meanwhile reload()'s isConfigurePath() validation uses genericMetaDirs(m_localPrefix).
-    // When m_localPrefix is non-empty, genericMetaDirs(m_localPrefix) prepends
-    // m_localPrefix to each DSG_DATA_DIRS entry, producing a doubled path that
-    // doesn't match the actual file location, causing "It's illegal resource".
-    //
-    // Fix: set DSG_DATA_DIRS to the absolute path under LocalPrefix AND set the
-    // server's localPrefix to empty. This way genericMetaDirs("") is used by
-    // both reload() (via m_localPrefix="") and reparse() (via load("")), and both
-    // resolve to {LocalPrefix}/usr/share/dsg/configs where the test files live.
-    EnvGuard localDsgDir;
-    localDsgDir.set("DSG_DATA_DIRS", (LocalPrefix + "/usr/share/dsg").toLocal8Bit());
-    server->setLocalPrefix("");
-
     server->initialize();
     auto path = server->acquireManager(APP_ID, FILE_NAME, QString(""));
     ASSERT_EQ(server->resourceSize(), 1);
@@ -798,4 +783,171 @@ TEST_F(ut_DConfigServer, removeUserDataNoConnectionsNoCrash) {
     ASSERT_EQ(server->resourceSize(), 1);
     server->removeUserData(99999);
     ASSERT_EQ(server->resourceSize(), 1);
+}
+
+TEST_F(ut_DConfigServer, validateIdentityAndNormalizeRoot)
+{
+    for (const auto &bad : {"nested", "/../x", "//", "/a/", "/a/./b"})
+        EXPECT_TRUE(server->acquireManager(APP_ID, FILE_NAME, bad).path().isEmpty());
+    EXPECT_TRUE(server->acquireManager("_", FILE_NAME, "").path().isEmpty());
+    EXPECT_TRUE(server->acquireManager(APP_ID, "a/b", "").path().isEmpty());
+    EXPECT_EQ(server->resourceSize(), 0);
+    const auto root = server->acquireManager(APP_ID, FILE_NAME, "/");
+    ASSERT_FALSE(root.path().isEmpty());
+    EXPECT_EQ(root.path(), server->acquireManager(APP_ID, FILE_NAME, "").path());
+    EXPECT_EQ(server->resourceSize(), 1);
+}
+
+TEST_F(ut_DConfigServer, discardIncludesUnownedFallbackAndKeepsOtherUser)
+{
+    server->removeUserData(TestUid);
+    ASSERT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    auto resource = server->resourceObject("/example");
+    ASSERT_TRUE(resource);
+    auto other = resource->createConn(APP_ID, TestUid + 1);
+    ASSERT_TRUE(other);
+    auto conn = resource->getConn(APP_ID, TestUid);
+    ASSERT_TRUE(conn);
+    auto generic = resource->noAppidFile();
+    ASSERT_TRUE(generic);
+    auto fallback = resource->noAppidCache(TestUid);
+    ASSERT_TRUE(fallback);
+    ASSERT_TRUE(generic->setValue("key2", "fallback", APP_ID, fallback));
+    ASSERT_EQ(conn->value("key2").variant(), QString("fallback"));
+    conn->setValue("key2", QDBusVariant("local"));
+    const auto key = conn->key();
+    ASSERT_EQ(server->m_syncRequestCache->requestsCount(), 1);
+    server->removeUserData(TestUid);
+    EXPECT_FALSE(resource->getCache(resource->getConnKey(VirtualInterAppId, TestUid)));
+    EXPECT_EQ(resource->getConn(APP_ID, TestUid + 1), other);
+    EXPECT_EQ(server->m_refManager->getRefResourceCountOnAllService(key), 0);
+    EXPECT_EQ(server->m_syncRequestCache->requestsCount(), 0);
+    ASSERT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    EXPECT_EQ(server->m_refManager->getRefResourceCountOnAllService(key), 1);
+    EXPECT_EQ(resource->getConn(key)->value("key2").variant(), QString("125"));
+}
+
+TEST_F(ut_DConfigServer, failedDeletionBlocksOnlyUntilSuccessfulRetry)
+{
+    server->removeUserData(TestUid);
+    const auto base = QDir::cleanPath(LocalPrefix + "/" + configPrefixPath());
+    ASSERT_TRUE(QDir().mkpath(base));
+    QFile blocker(base + "/" + QString::number(TestUid));
+    ASSERT_TRUE(blocker.open(QIODevice::WriteOnly));
+    blocker.close();
+    server->removeUserData(TestUid);
+    EXPECT_TRUE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    ASSERT_TRUE(blocker.remove());
+    server->removeUserData(TestUid);
+    EXPECT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+}
+
+TEST_F(ut_DConfigServer, failedReleaseRetainsChangesUntilTimedRetry)
+{
+    server->removeUserData(TestUid);
+    ASSERT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    auto resource = server->resourceObject("/example");
+    ASSERT_TRUE(resource);
+    auto conn = resource->getConn(APP_ID, TestUid);
+    ASSERT_TRUE(conn);
+    const auto base = QDir::cleanPath(LocalPrefix + "/" + configPrefixPath());
+    ASSERT_TRUE(QDir().mkpath(base));
+    QFile blocker(base + "/" + QString::number(TestUid));
+    ASSERT_TRUE(blocker.open(QIODevice::WriteOnly));
+    blocker.close();
+    auto queue = server->m_syncRequestCache;
+    queue->setDelaySyncTime(10);
+    conn->setValue("key2", QDBusVariant("pending"));
+    conn->release();
+    EXPECT_EQ(server->resourceSize(), 1);
+    EXPECT_TRUE(resource->isEmptyConn());
+    QSignalSpy spy(queue, &ConfigSyncRequestCache::syncConfigRequest);
+    ASSERT_TRUE(spy.wait(1000));
+    ASSERT_EQ(queue->requestsCount(), 1);
+    ASSERT_TRUE(blocker.remove());
+    ASSERT_TRUE(spy.wait(1000));
+    EXPECT_EQ(queue->requestsCount(), 0);
+    EXPECT_EQ(server->resourceSize(), 0);
+    ASSERT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    EXPECT_EQ(server->resourceObject("/example")->getConn(APP_ID, TestUid)->value("key2").variant(), QString("pending"));
+    server->removeUserData(TestUid);
+}
+
+TEST_F(ut_DConfigServer, collidingPathKeepsFirstManager)
+{
+    const auto busAddress = qgetenv("DBUS_SYSTEM_BUS_ADDRESS");
+    if (busAddress.isEmpty() || busAddress != qgetenv("DBUS_SESSION_BUS_ADDRESS"))
+        GTEST_SKIP() << "Run on an isolated dbus-run-session with the system bus redirected";
+    EnvGuard guard;
+    guard.set("DSG_CONFIG_CONNECTION_DISABLE_DBUS", "");
+    const QString alias = "org_foo_appid";
+    FileCopyGuard copy(":/config/example.json", QString(configPath()).replace(APP_ID, alias));
+    auto bus = QDBusConnection::systemBus();
+    const auto path = server->acquireManager(APP_ID, FILE_NAME, "").path();
+    ASSERT_FALSE(path.isEmpty());
+    auto original = bus.objectRegisteredAt(path);
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(server->acquireManager(alias, FILE_NAME, "").path().isEmpty());
+    EXPECT_EQ(bus.objectRegisteredAt(path), original);
+    auto first = server->resourceObject("/example")->getConn(APP_ID, TestUid);
+    ASSERT_EQ(first, original);
+    first->release();
+    EXPECT_FALSE(bus.objectRegisteredAt(path));
+    EXPECT_EQ(server->acquireManager(alias, FILE_NAME, "").path(), path);
+}
+
+TEST_F(ut_DConfigServer, retryParentReloadWithUnchangedSignature)
+{
+    const QString name = "inherited";
+    const auto path = QFileInfo(configPath()).dir().filePath(name + ".json");
+    FileCopyGuard copy(":/config/example.json", path);
+    server->initialize();
+    ASSERT_FALSE(server->acquireManager(APP_ID, name, "/a/b").path().isEmpty());
+    auto resource = server->resourceObject("/inherited/a/b");
+    ASSERT_TRUE(resource);
+    auto conn = resource->getConn(APP_ID, TestUid);
+    ASSERT_TRUE(conn);
+    QFile meta(path);
+    ASSERT_TRUE(meta.setPermissions(QFile::ReadOwner | QFile::WriteOwner));
+    ASSERT_TRUE(meta.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_GT(meta.write("{}"), 0);
+    meta.close();
+    server->reload();
+    EXPECT_TRUE(conn->containsWithoutProp("key2"));
+    ASSERT_TRUE(server->m_failedPaths.contains(QFileInfo(path).absoluteFilePath()));
+
+    ASSERT_TRUE(meta.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_GT(meta.write(R"({"magic":"dsg.config.meta","version":"1.0","contents":{"replacement":{"value":1,"serial":0}}})"), 0);
+    meta.close();
+    // Simulate recovery without a detectable change in size or ctime.
+    server->m_fileSignatures = server->allConfigureFileSignatures(LocalPrefix);
+    server->reload();
+    EXPECT_TRUE(server->m_failedPaths.isEmpty());
+    EXPECT_TRUE(conn->containsWithoutProp("replacement"));
+    EXPECT_FALSE(conn->containsWithoutProp("key2"));
+}
+
+TEST_F(ut_DConfigServer, genericNotificationDoesNotScheduleForwardedWrites)
+{
+    server->removeUserData(TestUid);
+    ASSERT_FALSE(server->acquireManager(APP_ID, FILE_NAME, "").path().isEmpty());
+    ASSERT_FALSE(server->acquireManager("", FILE_NAME, "").path().isEmpty());
+    auto resource = server->resourceObject("/example");
+    ASSERT_TRUE(resource);
+    auto mine = resource->getConn(APP_ID, TestUid);
+    auto other = resource->createConn(APP_ID, TestUid + 1);
+    auto generic = resource->getConn(VirtualInterAppId, TestUid);
+    ASSERT_TRUE(mine && other && generic);
+    QSignalSpy ownSignals(mine, &DSGConfigConn::valueChanged);
+    QSignalSpy otherSignals(other, &DSGConfigConn::valueChanged);
+    generic->setValue("key2", QDBusVariant("generic"));
+    EXPECT_EQ(ownSignals.count(), 1);
+    EXPECT_EQ(otherSignals.count(), 0);
+    EXPECT_EQ(server->m_syncRequestCache->requestsCount(), 1);
+    generic->setValue("array", QDBusVariant(QStringList{"shared", "value"}));
+    EXPECT_EQ(ownSignals.count(), 2);
+    EXPECT_EQ(otherSignals.count(), 1);
+    EXPECT_EQ(server->m_syncRequestCache->requestsCount(), 2);
+    server->removeUserData(TestUid);
+    EXPECT_EQ(server->m_syncRequestCache->requestsCount(), 1);
 }

@@ -29,6 +29,7 @@ list(APPEND SOURCES
 )
 
 ADD_EXECUTABLE(dconfigtest main.cpp ${HEADERS} ${SOURCES} ${DCONFIG_DBUS_XML} data.qrc)
+target_compile_features(dconfigtest PRIVATE cxx_std_17)
 
 # Expose private/protected members for testing (equivalent to protected=public private=public
 # but without breaking standard library headers)

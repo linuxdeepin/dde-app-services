@@ -63,6 +63,7 @@ public Q_SLOTS: // METHODS
     int flags(const QString &key);
 Q_SIGNALS: // SIGNALS
     void valueChanged(const QString &key);
+    void userValueChanged(const QString &key);
     void globalValueChanged(const QString &key);
     void subpathsChanged();
 
@@ -72,6 +73,7 @@ private:
     DTK_CORE_NAMESPACE::DConfigMeta *meta() const;
     DTK_CORE_NAMESPACE::DConfigFile *file() const;
     DTK_CORE_NAMESPACE::DConfigCache *cache() const;
+    bool canWrite(const QString &key);
     bool hasPermissionByUid(const QString &key) const;
 
 private:

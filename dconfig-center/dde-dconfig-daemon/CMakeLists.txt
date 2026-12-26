@@ -12,6 +12,7 @@ set(AUTOMOC_COMPILER_PREDEFINES ON)
 include(src.cmake)
 
 ADD_EXECUTABLE(dde-dconfig-daemon main.cpp ${HEADERS} ${SOURCES} ${DCONFIG_DBUS_XML})
+target_compile_features(dde-dconfig-daemon PRIVATE cxx_std_17)
 
 set(COMMON_LIBS
     Qt${QT_VERSION_MAJOR}::Core

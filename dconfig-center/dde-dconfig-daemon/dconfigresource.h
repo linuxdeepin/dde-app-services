@@ -48,13 +48,15 @@ public:
     DConfigCache *noAppidCache(const uint uid) const;
     DConfigFile *noAppidFile() const;
 
-    void save();
-    void save(const QString &appid);
+    bool save();
+    bool save(const QString &appid);
+    void discardUser(uint uid);
+    bool reparseAll();
 
     bool reparse(const QString &appid);
 
     void setSyncRequestCache(ConfigSyncRequestCache *cache);
-    // Returns whether a matching cache was found and save was attempted.
+    // Obsolete requests need no retry.
     bool doSyncConfigCache(const ConfigCacheKey &key);
 
     QList<ConnKey> getConnectionsByUid(const uint uid) const;
@@ -68,14 +70,14 @@ Q_SIGNALS:
     void globalValueChanged(const QString &key);
 
 private Q_SLOTS:
-    void onValueChanged(const QString &key);
+    void onUserValueChanged(const QString &key);
     void onGlobalValueChanged(const QString &key);
     void onReleaseChanged(const ConnServiceName &service);
 
 private:
-    void repareCache(DConfigCache *cache, DConfigMeta *oldMeta, DConfigMeta *newMeta);
-
-    void doUpdateGenericConfigValueChanged(const QString &key, const ConnKey &connKey);
+    void detachConn(const ConnKey &key);
+    void notifyUserChange(const ConnKey &connKey, const QString &key);
+    bool repairCache(DConfigCache *cache, DConfigMeta *oldMeta, DConfigMeta *newMeta);
 
     void doGlobalValueChanged(const QString &key, const ResourceKey &resourceKey);
 

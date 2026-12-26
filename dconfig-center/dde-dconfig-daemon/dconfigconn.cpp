@@ -172,18 +172,18 @@ void DSGConfigConn::setValue(const QString &key, const QDBusVariant &value)
     if (!contains(key))
         return;
 
-    if (!hasPermissionByUid(key))
+    if (!canWrite(key))
         return;
 
     const auto &v = decodeQDBusArgument(value.variant());
-    qCDebug(cfLog) << "Set value, key:" << key << ", now value:" << v << ", old value:" << file()->value(key, cache());
+    qCDebug(cfLog) << "Set key:" << key;
     if(!file()->setValue(key, v, getAppid(), cache()))
         return;
 
     if (meta()->flags(key).testFlag(DConfigFile::Global)) {
         emit globalValueChanged(key);
     } else {
-        emit valueChanged(key);
+        emit userValueChanged(key);
     }
 }
 
@@ -192,17 +192,20 @@ void DSGConfigConn::reset(const QString &key)
     if (!contains(key))
         return;
 
-    if (!hasPermissionByUid(key))
+    if (!canWrite(key))
         return;
 
-    qCDebug(cfLog) << "Reset value, key:" << key << ", old value:" << file()->value(key, cache());
+    const auto target = meta()->flags(key).testFlag(DConfigFile::Global) ? file()->globalCache() : cache();
+    if (!target->value(key).isValid())
+        return;
+    qCDebug(cfLog) << "Reset key:" << key;
     if(!file()->setValue(key, QVariant(), getAppid(), cache()))
         return;
 
     if (meta()->flags(key).testFlag(DConfigFile::Global)) {
         emit globalValueChanged(key);
     } else {
-        emit valueChanged(key);
+        emit userValueChanged(key);
     }
 }
 
@@ -222,28 +225,15 @@ QDBusVariant DSGConfigConn::value(const QString &key)
     // Try to get value from cache.
     auto value = file()->cacheValue(cache(), key);
     if (value.isNull()) {
-        const bool canFallback = m_resource->fallbackToGenericConfig();
-        // Fallback to generic configuration.
-        if (canFallback) {
-            const auto uid = getConnectionKey(m_key);
-            const auto &tmp = m_resource->noAppidFile()->cacheValue(m_resource->noAppidCache(uid), key);
-            if (!tmp.isNull()) {
-                value = tmp;
-                qCDebug(cfLog) << "Get [" << key << "]'s cache value from generic configuration.";
-            }
+        auto generic = m_resource->fallbackToGenericConfig() ? m_resource->noAppidFile() : nullptr;
+        if (generic) {
+            auto user = m_resource->noAppidCache(getConnectionKey(m_key));
+            value = generic->cacheValue(user, key);
         }
-        // Fallback to meta or global configuration.
         if (value.isNull())
             value = file()->value(key);
-
-        // Fallback to generic meta configuration.
-        if (value.isNull() && canFallback) {
-            const auto &tmp = m_resource->noAppidFile()->value(key);
-            if (!tmp.isNull()) {
-                value = tmp;
-                qCDebug(cfLog) << "Get [" << key << "]'s meta value from generic configuration.";
-            }
-        }
+        if (value.isNull() && generic)
+            value = generic->value(key);
     }
 
     if (value.isNull()) {
@@ -255,13 +245,13 @@ QDBusVariant DSGConfigConn::value(const QString &key)
         return QDBusVariant();
     }
 
-    qCDebug(cfLog) << "Get value key:" << key << ", value:" << value;
+    qCDebug(cfLog) << "Get key:" << key;
     return QDBusVariant{value};
 }
 
 bool DSGConfigConn::isDefaultValue(const QString &key)
 {
-    if (!contains(key))
+    if (!contains(key) || !hasPermissionByUid(key))
         return false;
 
     // Try to get value from cache.
@@ -338,6 +328,17 @@ DConfigFile *DSGConfigConn::file() const
 DConfigCache *DSGConfigConn::cache() const
 {
     return m_resource->getCache(m_key);
+}
+
+bool DSGConfigConn::canWrite(const QString &key)
+{
+    if (!hasPermissionByUid(key))
+        return false;
+    if (meta()->permissions(key) == DConfigFile::ReadWrite)
+        return true;
+    if (calledFromDBus())
+        sendErrorReply(QDBusError::AccessDenied, QString("Read-only key: %1").arg(key));
+    return false;
 }
 
 bool DSGConfigConn::hasPermissionByUid(const QString &key) const

@@ -90,13 +90,15 @@ private:
 
     std::optional<QString> updateInternal(const QString &path);
 
+    void releaseIfIdle(DSGConfigResource *resource);
+    QSet<QString> reparsePaths(const QSet<QString> &paths);
+
     // Reload interface related structures and methods
     struct FileSignature {
         qint64 size;
         QDateTime changeTime;
-        QString filePath;
     };
-    static QVector<FileSignature> allConfigureFileSignatures(const QString &localPrefix);
+    static QHash<QString, FileSignature> allConfigureFileSignatures(const QString &localPrefix);
 
 private:
 
@@ -114,7 +116,9 @@ private:
     ConfigSyncRequestCache *m_syncRequestCache = nullptr;
 
     // Last time of the configuration file signature
-    QVector<FileSignature> m_fileSignatures;
+    QHash<QString, FileSignature> m_fileSignatures;
 
+    QSet<QString> m_failedPaths;
+    QSet<uint> m_blockedUsers;
     void updateSubpaths();
 };
