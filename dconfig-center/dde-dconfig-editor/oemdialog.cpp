@@ -160,7 +160,7 @@ void OEMDialog::treeItemChanged(DStandardItem *valueItem)
         int count = 0;
         for (auto items : m_overrides)
             count += items.size();
-        m_selectedLabel->setText(tr("%1 changes").arg(count));
+        m_selectedLabel->setText(tr("%n changes", nullptr, count));
     }
 
     auto keyIndex = valueItem->index().siblingAtColumn(0);
