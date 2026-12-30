@@ -53,7 +53,7 @@ ExportDialog::ExportDialog(QWidget *parent)
         int selected = 0;
         for (auto item : m_childItems)
             selected += item->checkState() == Qt::Checked;
-        m_selectedLabel->setText(tr("%1 items selected").arg(selected));
+        m_selectedLabel->setText(tr("%n items selected", nullptr, selected));
     });
     connect(m_exportBtn, &DSuggestButton::clicked, this, &ExportDialog::saveFile);
 }
@@ -70,7 +70,7 @@ void ExportDialog::loadData(const QString &language)
             int selected = 0;
             for (auto item : m_childItems)
                 selected += item->checkState() == Qt::Checked;
-            m_selectedLabel->setText(tr("%1 items selected").arg(selected));
+            m_selectedLabel->setText(tr("%n items selected", nullptr, selected));
         }
     });
     m_rootItems.clear();
